@@ -2,7 +2,7 @@
 /* eslint-disable @typescript-eslint/no-magic-numbers */
 
 import { expect } from 'chai'
-import { spy, stub, FakeXMLHttpRequest, fakeServer } from 'sinon'
+import { spy, stub, FakeXMLHttpRequest, fakeServer, useFakeTimers } from 'sinon'
 // DOMParser is requited to support sinon fake xhr document parser
 import { JSDOM } from 'jsdom'
 globalThis.DOMParser = new JSDOM().window.DOMParser
@@ -158,11 +158,10 @@ describe('Scihub test', () => {
       openAccessStub.restore()
     })
 
-    it('captcha redirects user and stops execution', async () => {
+    it('stops the batch when the viewer cannot be opened', async () => {
       const openInViewerSpy = spy(Zotero, 'openInViewer')
       const alertStub = stub(Zotero, 'alert')
 
-      // captachItem has weird response
       await Zotero.Scihub.updateItems([captchaItem, regularItem1])
 
       expect(openInViewerSpy.calledOnce).to.be.true
@@ -170,6 +169,129 @@ describe('Scihub test', () => {
 
       openInViewerSpy.restore()
       alertStub.restore()
+    })
+
+    describe('verification in Zotero', () => {
+      let clock
+      let viewer
+      let browser: { currentURI: { spec: string }, browsingContext: { currentWindowGlobal: object } }
+      let sendQuery
+      let openViewer
+      const pdfPage = '<object type="application/pdf" data="/storage/verified.pdf"></object>'
+
+      beforeEach(() => {
+        clock = useFakeTimers()
+        sendQuery = stub().resolves(pdfPage)
+        browser = {
+          currentURI: { spec: 'https://sci-hub.ru/captcha' },
+          browsingContext: { currentWindowGlobal: { getActor: () => ({ sendQuery }) } },
+        }
+        viewer = { closed: false, close: spy(), document: { querySelector: () => browser } }
+        openViewer = stub(Zotero, 'openInViewer').returns(viewer)
+      })
+
+      afterEach(() => {
+        openViewer.restore()
+        clock.restore()
+      })
+
+      it('resumes the original item and batch after the user verifies, without retrying the article request', async () => {
+        sendQuery.onFirstCall().resolves('<div class="question"><button class="answer">No</button></div>')
+        const task = Zotero.Scihub.updateItems([captchaItem, regularItem1])
+        await clock.tickAsync(1000)
+        expect(attachmentSpy.notCalled).to.be.true
+        await Zotero.Scihub.updateItems([captchaItem])
+        await clock.tickAsync(1000)
+        await task
+        expect(server.requests).to.have.length(2)
+        expect(openViewer.calledOnce).to.be.true
+        expect(viewer.close.calledOnce).to.be.true
+        expect(attachmentSpy.calledTwice).to.be.true
+        expect(attachmentSpy.firstCall.args[0]).to.include({
+          url: 'https://sci-hub.ru/storage/verified.pdf', parentItemID: captchaItem.id, renameIfAllowedType: true,
+        })
+        expect(attachmentSpy.secondCall.args[0].parentItemID).to.equal(regularItem1.id)
+      })
+
+      it('handles an article HTTP 403 and a viewer navigation during the query', async () => {
+        server.respondWith('GET', 'https://sci-hub.ru/10.1037/a0023781', [
+          403, { 'Content-Type': 'application/xml' }, '<html><body>Forbidden</body></html>',
+        ])
+        browser.currentURI.spec = 'https://sci-hub.ru/10.1037/a0023781'
+        sendQuery.onFirstCall().rejects(new Error('Document replaced'))
+        const task = Zotero.Scihub.updateItems([regularItem1])
+        await clock.tickAsync(2000)
+        await task
+        expect(attachmentSpy.calledOnce).to.be.true
+        expect(openViewer.calledOnce).to.be.true
+      })
+
+      it('ignores unrelated pages and cancels when the user closes the window', async () => {
+        browser.currentURI.spec = 'https://example.org/captcha'
+        const task = Zotero.Scihub.updateItems([captchaItem, regularItem1])
+        await clock.tickAsync(1000)
+        browser.currentURI.spec = 'https://sci-hub.ru/unrelated'
+        await clock.tickAsync(1000)
+        viewer.closed = true
+        await clock.tickAsync(1000)
+        await task
+        expect(sendQuery.notCalled).to.be.true
+        expect(attachmentSpy.notCalled).to.be.true
+        expect(clock.countTimers()).to.equal(0)
+      })
+
+      it('times out even when the viewer does not respond', async () => {
+        sendQuery.returns(new Promise(() => undefined))
+        const task = Zotero.Scihub.updateItems([captchaItem])
+        await clock.tickAsync(180000)
+        await task
+        expect(attachmentSpy.notCalled).to.be.true
+        expect(clock.countTimers()).to.equal(0)
+      })
+
+      it('stops waiting on plugin shutdown', async () => {
+        const task = Zotero.Scihub.updateItems([captchaItem])
+        await clock.tickAsync(500)
+        Zotero.Scihub.shutdown()
+        await clock.tickAsync(500)
+        await task
+        expect(sendQuery.notCalled).to.be.true
+        expect(attachmentSpy.notCalled).to.be.true
+        expect(clock.countTimers()).to.equal(0)
+      })
+
+      it('supports a viewer with a directly readable document', async () => {
+        viewer.document.querySelector = () => ({
+          currentURI: browser.currentURI,
+          contentDocument: new DOMParser().parseFromString(pdfPage, 'text/html'),
+        })
+        const task = Zotero.Scihub.updateItems([captchaItem])
+        await clock.tickAsync(1000)
+        await task
+        expect(attachmentSpy.calledOnce).to.be.true
+        expect(viewer.close.calledOnce).to.be.true
+      })
+
+      it('does not attach a second PDF if another download finishes first', async () => {
+        const item: typeof captchaItem = Object.create(captchaItem)
+        const task = Zotero.Scihub.updateItems([item])
+        await clock.tickAsync(500)
+        item.getAttachments = () => itemWithPdf.getAttachments()
+        await clock.tickAsync(500)
+        await task
+        expect(attachmentSpy.notCalled).to.be.true
+      })
+
+      it('does not reopen verification on a PDF import error', async () => {
+        attachmentSpy.restore()
+        attachmentSpy = stub(Zotero.Attachments, 'importFromURL').rejects(new Error('403 Forbidden'))
+        const task = Zotero.Scihub.updateItems([captchaItem])
+        await clock.tickAsync(1000)
+        await task
+        expect(attachmentSpy.calledOnce).to.be.true
+        expect(progressWindowSpy.calledWith('Error')).to.be.true
+        expect(openViewer.calledOnce).to.be.true
+      })
     })
   })
 })
