@@ -31,9 +31,10 @@ have a paper, the plugin looks for it on [Sci-Net](https://sci-net.xyz/), where 
 papers are uploaded by the community.
 
 Sci-Hub may ask you to prove that you are not a robot. When that happens the plugin
-opens the Sci-Hub page in a Zotero window: answer the question there ("No"/"Нет"),
-close the window and run "Update Scihub PDF" again. Solving it in your regular
-browser would not help, since Zotero does not see your browser's cookies.
+opens a Zotero window. Answer the question there and leave the window open.
+When the article displays a PDF link, the plugin closes the window, resumes
+the download and continues the batch. Closing the window yourself cancels the
+wait. If no PDF link appears within three minutes, the plugin stops waiting.
 
 #### Configuration
 
