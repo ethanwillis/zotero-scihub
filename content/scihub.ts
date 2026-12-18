@@ -252,15 +252,23 @@ class Scihub {
   }
 
   private async fetchPage(url: URL): Promise<XMLHttpRequest> {
-    const xhr = await Zotero.HTTP.request('GET', url.href, {
-      responseType: 'document',
-      // sci-hub.ru serves its pages with a 10-year max-age: without this a retry
-      // after solving the captcha would get the cached captcha page again
-      noCache: true,
-      // a 404 is Sci-Hub's "no such paper" answer, not a transport error
-      successCodes: false,
-      headers: { 'User-Agent': Scihub.USER_AGENT },
-    })
+    let xhr: XMLHttpRequest
+    try {
+      xhr = await Zotero.HTTP.request('GET', url.href, {
+        responseType: 'document',
+        // sci-hub.ru serves its pages with a 10-year max-age: without this a retry
+        // after solving the captcha would get the cached captcha page again
+        noCache: true,
+        // a 404 is Sci-Hub's "no such paper" answer, not a transport error
+        successCodes: false,
+        headers: { 'User-Agent': Scihub.USER_AGENT },
+      })
+    } catch (error) {
+      // Every status being accepted, only a timeout or Zotero being offline end up here: no
+      // answer either, as when a firewall drops the packets instead of refusing the connection
+      Zotero.debug(`scihub: no response from "${url}": ${error}`)
+      throw new NetworkError(url.host)
+    }
     if (xhr.status === HttpCodes.NO_RESPONSE) {
       // The Gecko error code (e.g. NS_ERROR_UNKNOWN_HOST) tells DNS, TLS and connection problems apart
       const channelStatus = (xhr as XMLHttpRequest & { channel?: { status: number } }).channel?.status
