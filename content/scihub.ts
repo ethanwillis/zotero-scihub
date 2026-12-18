@@ -197,7 +197,7 @@ class Scihub {
           break
         } else {
           // Break if Captcha is reached, alert user and open the page in Zotero
-          const scihubUrl = new URL(doi, this.getBaseScihubUrl())
+          const scihubUrl = UrlUtil.doiPage(doi, this.getBaseScihubUrl())
           Zotero.alert(Zotero.getMainWindow(), 'Sci-Hub',
             `Captcha is required or PDF is not ready yet for "${item.getField('title')}".\n\
             The Sci-Hub page will open in Zotero: solve the captcha there,\n\
@@ -215,12 +215,12 @@ class Scihub {
 
     let pdfUrl: string
     try {
-      pdfUrl = await this.fetchScihubPdfUrl(new URL(doi, this.getBaseScihubUrl()))
+      pdfUrl = await this.fetchScihubPdfUrl(UrlUtil.doiPage(doi, this.getBaseScihubUrl()))
     } catch (scihubError) {
       // Captcha and other unexpected errors are handled by the caller
       if (!(scihubError instanceof PdfNotFoundError) && !(scihubError instanceof NetworkError)) throw scihubError
       // Fall back to Sci-Net for papers Sci-Hub does not have (or cannot serve right now)
-      const scinetUrl = new URL(doi, this.getBaseScinetUrl())
+      const scinetUrl = UrlUtil.doiPage(doi, this.getBaseScinetUrl())
       Zotero.debug(`scihub: ${scihubError.message}, trying "${scinetUrl}"`)
       try {
         pdfUrl = await this.fetchScinetPdfUrl(scinetUrl)
@@ -347,15 +347,8 @@ class Scihub {
   }
 
   private getDoi(item: ZoteroItem): string | null {
-    const doiField = item.getField('DOI')
-    const doiFromExtra = this.getDoiFromExtra(item)
-    const doiFromUrl = this.getDoiFromUrl(item)
-    const doi = doiField ?? doiFromExtra ?? doiFromUrl
-
-    if (doi && (typeof doi === 'string') && doi.length > 0) {
-      return doi
-    }
-    return null
+    // Zotero returns '' for a field which is empty or which the item type does not have
+    return UrlUtil.parseDoi(item.getField('DOI')) || this.getDoiFromExtra(item) || this.getDoiFromUrl(item)
   }
 
   private getDoiFromExtra(item: ZoteroItem): string | null {
@@ -363,21 +356,13 @@ class Scihub {
     // values in extra are <key>: <value> separated by newline
     const extra = item.getField('extra')
     const match = extra?.match(/^DOI: (.+)$/m)
-    if (match) {
-      return match[1]
-    }
-    return null
+    return match ? UrlUtil.parseDoi(match[1]) : null
   }
 
   private getDoiFromUrl(item: ZoteroItem): string | null {
     // If item was added by the doi.org url it can be extracted from its pathname
     const url = item.getField('url')
-    const isDoiOrg = url?.match(/\bdoi\.org\b/i)
-    if (isDoiOrg) {
-      const doiPath = new URL(url).pathname
-      return decodeURIComponent(doiPath).replace(/^\//, '')
-    }
-    return null
+    return /^https?:/i.test(url) ? UrlUtil.parseDoi(url) : null
   }
 }
 
