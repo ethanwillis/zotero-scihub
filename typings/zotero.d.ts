@@ -30,6 +30,15 @@ interface ZoteroLibrary {
   editable: boolean
 }
 
+// Subset of nsIFile
+interface ZoteroLocalFile {
+  path: string
+  clone: () => ZoteroLocalFile
+  append: (name: string) => void
+  exists: () => boolean
+  remove: (recursive: boolean) => void
+}
+
 interface ProgressWindow {
   changeHeadline: (headline: string, icon?: string, postText?: string) => void
   addDescription: (body: string) => void
@@ -76,11 +85,33 @@ interface IZotero {
       noCache?: boolean,
       successCodes?: number[] | false,
       headers?: Record<string, string>,
+      // milliseconds for the whole request, 30000 by default
+      timeout?: number,
     }) => Promise<XMLHttpRequest>
   }
 
+  File: {
+    putContentsAsync: (path: ZoteroLocalFile | string, data: string | Blob) => Promise<void>
+    getValidFileName: (fileName: string) => string
+  }
+
   Attachments: {
-    importFromURL: (options: Record<string, any>) => Promise<ZoteroItem>
+    // A directory under Zotero's storage directory, for createURLAttachmentFromTemporaryStorageDirectory()
+    createTemporaryStorageDirectory: () => Promise<ZoteroLocalFile>
+    // Creates an imported URL attachment and moves the directory into its storage location
+    createURLAttachmentFromTemporaryStorageDirectory: (options: {
+      directory: string
+      libraryID?: ZoteroItem['libraryID']
+      parentItemID?: ZoteroItem['id']
+      title?: string
+      filename: string
+      url: string
+      contentType: string
+    }) => Promise<ZoteroItem>
+    // Whether the user's file renaming settings apply to new attachments of this type
+    isRenameAllowedForType: (contentType: string, libraryID?: ZoteroItem['libraryID']) => boolean
+    // File name (without extension) built from the user's renaming template
+    getFileBaseNameFromItem: (item: ZoteroItem, options?: { attachmentTitle?: string }) => string
     // Zotero's "Find Full Text": resolves an open-access PDF and attaches it, false if none
     addAvailableFile: (item: ZoteroItem, options?: { methods?: string[] }) => Promise<ZoteroItem | false>
   }
@@ -99,4 +130,4 @@ interface IZotero {
   }
 }
 
-export { ZoteroItem, ZoteroObserver, IZotero, IZoteroPane, ProgressWindow }
+export { ZoteroItem, ZoteroObserver, IZotero, IZoteroPane, ProgressWindow, ZoteroLocalFile }
