@@ -20,7 +20,7 @@ describe('Scihub test', () => {
     let server
 
     beforeEach(() => {
-      attachmentSpy = spy(Zotero.Attachments, 'importFromURL')
+      attachmentSpy = spy(Zotero.Attachments, 'createURLAttachmentFromTemporaryStorageDirectory')
 
       // Allows sinon to enable FakeXHR module, since xhr is not available otherwise
       globalThis.XMLHttpRequest = FakeXMLHttpRequest
@@ -46,6 +46,11 @@ describe('Scihub test', () => {
         '<html><body><div class="question"><div class="ask">Вы робот?</div><div class="answer">Нет</div></div>' +
         '<altcha-widget></altcha-widget></body></html>',
       ])
+      // PDFs linked from the pages above and below; Sci-Hub serves them with a newline before the header
+      for (const url of ['https://example.com/regular_item_1.pdf', 'https://example.com/doi_in_extra_item.pdf?param=val#tag',
+        'https://example.com/doi_in_url_item.pdf', 'https://sci-net.xyz/storage/2024/paper.pdf', 'https://sci-net.xyz/storage/2024/paper.pdf#view=FitH']) {
+        server.respondWith('GET', url, [200, { 'Content-Type': 'application/pdf' }, '\n%PDF-1.4'])
+      }
       server.respondWith('GET', 'https://sci-hub.ru/42.0/69', [
         404, { 'Content-Type': 'application/xml' },
         '<html><body>статьи по запросу не найдены</body></html>',
@@ -103,15 +108,15 @@ describe('Scihub test', () => {
       expect(attachmentSpy.callCount).to.equals(3)
 
       expect(attachmentSpy.firstCall.args[0].url).to.equal('https://example.com/regular_item_1.pdf')
-      expect(attachmentSpy.firstCall.args[0].renameIfAllowedType).to.equal(true)
+      expect(attachmentSpy.firstCall.args[0].filename).to.equal('Renamed - regularItemTitle1.pdf')
       expect(attachmentSpy.firstCall.args[0].title).to.equal('regularItemTitle1')
 
       expect(attachmentSpy.secondCall.args[0].url).to.equal('https://example.com/doi_in_extra_item.pdf?param=val#tag')
-      expect(attachmentSpy.secondCall.args[0].renameIfAllowedType).to.equal(true)
+      expect(attachmentSpy.secondCall.args[0].filename).to.equal('Renamed - DOIinExtraItemTitle.pdf')
       expect(attachmentSpy.secondCall.args[0].title).to.equal('DOIinExtraItemTitle')
 
       expect(attachmentSpy.thirdCall.args[0].url).to.equal('https://example.com/doi_in_url_item.pdf')
-      expect(attachmentSpy.thirdCall.args[0].renameIfAllowedType).to.equal(true)
+      expect(attachmentSpy.thirdCall.args[0].filename).to.equal('Renamed - DOIinUrlItemTitle.pdf')
       expect(attachmentSpy.thirdCall.args[0].title).to.equal('DOIinUrlItemTitle')
     })
 
@@ -142,7 +147,7 @@ describe('Scihub test', () => {
 
       expect(attachmentSpy.calledOnce).to.be.true
       expect(attachmentSpy.firstCall.args[0].url).to.equal('https://sci-net.xyz/storage/2024/paper.pdf#view=FitH')
-      expect(attachmentSpy.firstCall.args[0].renameIfAllowedType).to.equal(true)
+      expect(attachmentSpy.firstCall.args[0].filename).to.equal('Renamed - regularItemTitle2.pdf')
     })
 
     it('attaches an open-access copy when neither Sci-Hub nor Sci-Net have the PDF', async () => {

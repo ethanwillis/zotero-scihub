@@ -1,25 +1,66 @@
 import type { ZoteroItem, IZotero } from '../typings/zotero'
+import { PdfUtil } from './pdfUtil'
+import { UrlUtil } from './urlUtil'
 
 declare const Zotero: IZotero
 
-export abstract class ZoteroUtil {
-  public static async attachRemotePDFToItem(pdfUrl: URL, item: ZoteroItem): Promise<void> {
-    // Download PDF and add as attachment
-    const importOptions = {
-      libraryID: item.libraryID,
-      url: pdfUrl.href,
-      parentItemID: item.id,
-      title: item.getField('title'),
-      // Let Zotero name the file using the user's file renaming settings
-      renameIfAllowedType: true,
-      contentType: 'application/pdf',
-      referrer: '',
-      cookieSandbox: null,
-    }
-    Zotero.debug(`Import Options: ${JSON.stringify(importOptions, null, '\t')}`)
+const PDF_CONTENT_TYPE = 'application/pdf'
+// Zotero.HTTP.request times out after 30 s by default, short for a large PDF
+const PDF_DOWNLOAD_TIMEOUT_MS = 120000
 
-    const result = await Zotero.Attachments.importFromURL(importOptions)
-    Zotero.debug(`Import result: ${JSON.stringify(result)}`)
+export abstract class ZoteroUtil {
+  // Downloads the PDF and attaches it to the item, as Zotero.Attachments.importFromURL()
+  // would (imported URL attachment, file named by the user's renaming settings), but
+  // without its file type check, which rejects the PDFs Sci-Hub serves (see PdfUtil)
+  public static async attachRemotePDFToItem(pdfUrl: URL, item: ZoteroItem): Promise<void> {
+    const xhr = await Zotero.HTTP.request('GET', pdfUrl.href, {
+      responseType: 'arraybuffer',
+      noCache: true,
+      timeout: PDF_DOWNLOAD_TIMEOUT_MS,
+    })
+    const pdf = PdfUtil.trimToHeader(new Uint8Array(xhr.response as ArrayBuffer))
+    if (!pdf) throw new Error(`Not a PDF: ${pdfUrl}`)
+
+    const title = item.getField('title')
+    const filename = ZoteroUtil.getPdfFileName(item, pdfUrl, title)
+    const directory = await Zotero.Attachments.createTemporaryStorageDirectory()
+    try {
+      const file = directory.clone()
+      file.append(filename)
+      await Zotero.File.putContentsAsync(file, new Blob([pdf]))
+      // Moves the directory into the attachment's storage location
+      await Zotero.Attachments.createURLAttachmentFromTemporaryStorageDirectory({
+        directory: directory.path,
+        libraryID: item.libraryID,
+        parentItemID: item.id,
+        title,
+        filename,
+        url: pdfUrl.href,
+        contentType: PDF_CONTENT_TYPE,
+      })
+    } catch (error) {
+      try {
+        if (directory.exists()) directory.remove(true)
+      } catch (cleanupError) {
+        Zotero.debug(`scihub: cannot remove "${directory.path}": ${cleanupError}`)
+      }
+      throw error
+    }
+    Zotero.debug(`scihub: attached "${pdfUrl}" to "${title}" as "${filename}"`)
+  }
+
+  private static getPdfFileName(item: ZoteroItem, pdfUrl: URL, title: string): string {
+    if (Zotero.Attachments.isRenameAllowedForType(PDF_CONTENT_TYPE, item.libraryID)) {
+      return `${Zotero.Attachments.getFileBaseNameFromItem(item, { attachmentTitle: title })}.pdf`
+    }
+    // Renaming is disabled for PDFs: keep the name from the URL
+    let fileName = UrlUtil.extractFileNameFromUrl(pdfUrl) ?? 'file'
+    try {
+      fileName = decodeURIComponent(fileName)
+    } catch {
+      // Malformed percent-encoding: keep the name as it is
+    }
+    return Zotero.File.getValidFileName(/\.pdf$/i.test(fileName) ? fileName : `${fileName}.pdf`)
   }
 
   // eslint-disable-next-line @typescript-eslint/no-magic-numbers
