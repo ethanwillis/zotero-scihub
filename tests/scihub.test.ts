@@ -145,6 +145,22 @@ describe('Scihub test', () => {
       expect(attachmentSpy.firstCall.args[0].renameIfAllowedType).to.equal(true)
     })
 
+    it('falls back to Sci-Net when Sci-Hub does not answer in time', async () => {
+      const requestStub = stub(Zotero.HTTP, 'request').callThrough()
+      requestStub.withArgs('GET', 'https://sci-hub.ru/10.1119/1.2805241').rejects(new Error('Request timed out after 30000 ms'))
+      server.respondWith('GET', 'https://sci-net.xyz/10.1119/1.2805241', [
+        200, { 'Content-Type': 'application/xml' },
+        '<html><body><div class="pdf"><iframe src="/storage/2024/paper.pdf"></iframe></div></body></html>',
+      ])
+
+      await Zotero.Scihub.updateItems([regularItem2])
+
+      expect(attachmentSpy.calledOnce).to.be.true
+      expect(attachmentSpy.firstCall.args[0].url).to.equal('https://sci-net.xyz/storage/2024/paper.pdf')
+
+      requestStub.restore()
+    })
+
     it('attaches an open-access copy when neither Sci-Hub nor Sci-Net have the PDF', async () => {
       const openAccessStub = stub(Zotero.Attachments, 'addAvailableFile').resolves(regularItem2)
 
