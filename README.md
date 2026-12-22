@@ -1,6 +1,24 @@
-# Note/News:
-Big recent update that fixes lots of small issues and the major compat ones for newer version of zotero.
+# ![Freedom Index — Anna's Archive torrent health](images/freedom-index-header.webp)
 
+Hello people of the world,
+
+As you are probably aware Anna's Archive was recently taken offline. It is not completely unexpected, but it is a call to arms to those of us who are able.
+
+I made this project many years ago in order to assist myself and others who value knowledge and academic freedom. And I willing provided it for free because I believe in this mission.
+
+Protecting our ability to acquire knowledge is important.
+
+I have started a new project to provide tooling that the entire community can use in order to recover quickly from events like these now and in the future.
+
+Please take a look and feel free to reach out to me on [x.com - @elwillis10](https://x.com/ELWillis10), on Github in issues on this project, or on issues on my new projects on [ngit here](https://gitworkshop.dev/npub1m0ws04htflvjgxsasjwhxp549ttxtjtrs2spa0s9lc86lavwskds5m5ghw)
+
+Below are some visuals from the new tools I'm building including the freedomindex: [https://freedomindex.dogpat.ch/](https://freedomindex.dogpat.ch/)
+
+We can win :)
+
+![Freedom Index dashboard showing 7.24% of measured pieces with at least three observed copies](images/freedom-index.webp)
+
+![Reseed overview showing catalog health, seeders per torrent, and scan progress](images/reseed-overview.webp)
 
 # Zotero Scihub
 
