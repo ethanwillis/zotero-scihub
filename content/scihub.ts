@@ -10,6 +10,7 @@ enum HttpCodes {
   // Zotero.HTTP.request reports 0 when no response came back (DNS failure, connection refused...)
   NO_RESPONSE = 0,
   DONE = 200,
+  FORBIDDEN = 403,
   NOT_FOUND = 404,
 }
 
@@ -48,7 +49,8 @@ class Scihub {
   private static readonly DEFAULT_SCINET_URL = 'https://sci-net.xyz/'
   private static readonly DEFAULT_AUTOMATIC_PDF_DOWNLOAD = true
   private static readonly MENU_ELEMENT_CLASS = 'zotero-scihub-menu'
-  private static readonly USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 11_3_1 like Mac OS X) AppleWebKit/603.1.30 (KHTML, like Gecko) Version/10.0 Mobile/14E304 Safari/602.1'
+  private readonly pendingItems = new Set<string>()
+  private viewerGeneration = 0
   private observerId: string | null = null
   private prefPaneId: string | null = null
   private initialized = false
@@ -108,6 +110,7 @@ class Scihub {
   }
 
   public shutdown(): void {
+    this.viewerGeneration++
     if (this.observerId) {
       Zotero.Notifier.unregisterObserver(this.observerId)
       this.observerId = null
@@ -157,12 +160,7 @@ class Scihub {
   }
 
   public async updateItems(items: ZoteroItem[]): Promise<void> {
-    // WARN: Sequentially go through items, parallel will fail due to rate-limiting
-    // Cycle needs to be broken if scihub asks for Captcha,
-    // then user have to be redirected to the page to fill it in.
-    // The page is opened in Zotero's own browser window because it shares
-    // Zotero's cookie jar: once the captcha is solved there, the next
-    // Zotero.HTTP.request goes through (an external browser keeps the cookie for itself)
+    // Keep requests sequential, and resume directly from the viewer's loaded document.
     for (const item of items) {
       // Skip items which are not processable
       if (!item.isRegularItem()) { continue }
@@ -181,6 +179,9 @@ class Scihub {
         continue
       }
 
+      if (this.pendingItems.has(item.id)) continue
+      this.pendingItems.add(item.id)
+
       try {
         await this.updateItem(doi, item)
       } catch (error) {
@@ -196,18 +197,85 @@ class Scihub {
             (e.g. https://sci-hub.box/) or another network.`)
           break
         } else {
-          // Break if Captcha is reached, alert user and open the page in Zotero
-          const scihubUrl = new URL(doi, this.getBaseScihubUrl())
-          Zotero.alert(Zotero.getMainWindow(), 'Sci-Hub',
-            `Captcha is required or PDF is not ready yet for "${item.getField('title')}".\n\
-            The Sci-Hub page will open in Zotero: solve the captcha there,\n\
-            then restart the fetching process manually.\n\
-            Error message: ${error}`)
-          Zotero.openInViewer(scihubUrl.href)
+          // An import error is not evidence of a captcha on the article page.
+          ZoteroUtil.showPopup('PDF download failed', String(error), true)
           break
         }
+      } finally {
+        this.pendingItems.delete(item.id)
       }
     }
+  }
+
+  private async readViewerPdf(win: Window, article: URL): Promise<string | null> {
+    const browser = win.document.querySelector<Element & {
+      currentURI?: { spec: string }
+      browsingContext?: {
+        currentWindowGlobal?: { getActor: (name: string) => { sendQuery: (name: string) => Promise<string> } }
+      }
+      contentDocument?: Document
+    }>('browser')
+    const uri = browser?.currentURI?.spec
+    if (!browser || !uri) return null
+    // Never attach a file from another article the user navigated to.
+    const page = new URL(uri)
+    if (page.origin !== article.origin ||
+      decodeURIComponent(page.pathname).toLowerCase() !== decodeURIComponent(article.pathname).toLowerCase()) return null
+
+    // In remote viewers contentDocument is unavailable. Read the current page
+    // through Zotero's PageData actor, without repeating the HTTP request.
+    const current = browser.browsingContext?.currentWindowGlobal
+    let doc = browser.contentDocument
+    if (!doc && current?.getActor) {
+      const html = await current.getActor('PageData').sendQuery('documentHTML')
+      if (browser.browsingContext?.currentWindowGlobal !== current || browser.currentURI?.spec !== uri) return null
+      doc = new DOMParser().parseFromString(html, 'text/html')
+    }
+    if (!doc || this.isCaptchaPage(doc.querySelector('body'))) return null
+    const pdf = this.extractScihubPdfUrl(doc, uri)
+    return pdf && /^https?:\/\//i.test(pdf) ? pdf : null
+  }
+
+  private waitForVerification(article: URL): Promise<string> {
+    const win = Zotero.openInViewer(article.href)
+    if (!win) throw new Error('Could not open the verification window')
+    ZoteroUtil.showPopup('Waiting for verification', 'Complete verification in Zotero. The download will resume automatically.')
+    const generation = this.viewerGeneration
+    const timeoutMs = 180000
+    const pollMs = 1000
+    const deadline = Date.now() + timeoutMs
+    return new Promise<string>((resolve, reject) => {
+      let reading = false
+      const poll = async () => {
+        // Keep cancellation and timeout responsive even during a pending actor query.
+        if (win.closed || generation !== this.viewerGeneration || Date.now() >= deadline) {
+          clearInterval(timer)
+          reject(new Error(Date.now() >= deadline ? 'Timed out waiting for the PDF' : 'Verification cancelled'))
+          return
+        }
+        if (reading) return
+        reading = true
+        try {
+          const pdf = await this.readViewerPdf(win, article)
+          if (pdf && !win.closed && generation === this.viewerGeneration && Date.now() < deadline) {
+            clearInterval(timer)
+            resolve(pdf)
+            win.close()
+          }
+        } catch (error) {
+          // A navigation can replace the actor during the query.
+          Zotero.debug(`scihub: waiting for viewer: ${error}`)
+        } finally {
+          reading = false
+        }
+      }
+      const timer = setInterval(() => {
+        poll().catch(error => {
+          clearInterval(timer)
+          reject(error)
+        })
+      }, pollMs)
+    })
   }
 
   private async updateItem(doi: string, item: ZoteroItem) {
@@ -238,7 +306,10 @@ class Scihub {
       }
     }
 
-    await ZoteroUtil.attachRemotePDFToItem(UrlUtil.urlToHttps(pdfUrl), item)
+    // Another download may have finished while the user was verifying.
+    if (!this.hasPdfAttachment(item)) {
+      await ZoteroUtil.attachRemotePDFToItem(UrlUtil.urlToHttps(pdfUrl), item)
+    }
   }
 
   private async attachOpenAccessPdf(item: ZoteroItem): Promise<boolean> {
@@ -259,7 +330,6 @@ class Scihub {
       noCache: true,
       // a 404 is Sci-Hub's "no such paper" answer, not a transport error
       successCodes: false,
-      headers: { 'User-Agent': Scihub.USER_AGENT },
     })
     if (xhr.status === HttpCodes.NO_RESPONSE) {
       // The Gecko error code (e.g. NS_ERROR_UNKNOWN_HOST) tells DNS, TLS and connection problems apart
@@ -279,9 +349,11 @@ class Scihub {
 
     if (xhr.status === HttpCodes.DONE && pdfUrl) {
       return pdfUrl
-    } else if (xhr.status === HttpCodes.DONE && this.isCaptchaPage(body)) {
-      Zotero.debug(`scihub: captcha requested at "${scihubUrl}"`)
-      throw new Error('Sci-Hub asks to verify that you are not a robot')
+    } else if (xhr.status === HttpCodes.FORBIDDEN || (xhr.status === HttpCodes.DONE && this.isCaptchaPage(body))) {
+      const target = new URL(xhr.responseURL || scihubUrl.href)
+      // Verification redirects can have a different path. Start at the article.
+      if (target.pathname !== scihubUrl.pathname) return this.waitForVerification(scihubUrl)
+      return this.waitForVerification(target)
     } else if (xhr.status === HttpCodes.NOT_FOUND || xhr.status === HttpCodes.DONE) {
       // Any other 200 page (empty page, "not in the database", "try Sci-Net"...) means no PDF here
       if (!this.isPdfNotAvailable(body)) {
