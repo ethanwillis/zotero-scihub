@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.2 — Zotero 11 compatibility
+
+- Raise the maximum supported Zotero version to 11.0.*.
+
 ## 2.0.1 — PDF file renaming
 
 - Downloaded PDFs now use Zotero's file renaming settings and parent-item
