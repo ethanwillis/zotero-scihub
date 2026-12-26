@@ -1,6 +1,7 @@
 import type { ZoteroItem, IZotero, ZoteroObserver } from '../typings/zotero'
 import { ItemPane } from './itemPane'
 import { ToolsPane } from './toolsPane'
+import { PdfDownloadError, PdfStorageUnavailableError } from './pdfDownloadError'
 import { UrlUtil } from './urlUtil'
 import { ZoteroUtil } from './zoteroUtil'
 
@@ -28,6 +29,10 @@ class NetworkError extends Error {
     Object.setPrototypeOf(this, NetworkError.prototype)
   }
 }
+
+// Sci-Hub assigns a storage backend each time the DOI page is loaded: reload it up to twice more
+const SCIHUB_PDF_ATTEMPTS = 3
+const SCIHUB_RETRY_DELAY_MS = 1000
 
 class ItemObserver implements ZoteroObserver {
   // Called when a new item is added to the library
@@ -188,6 +193,10 @@ class Scihub {
           // Do not stop traversing items if PDF is missing for one of them
           ZoteroUtil.showPopup('PDF not available', `${error.message}.\n"${item.getField('title')}"`, true)
           continue
+        } else if (error instanceof PdfDownloadError) {
+          // A storage node failure only affects this item: report it and go on with the next one
+          ZoteroUtil.showPopup('PDF download failed', `${error.message}.\n"${item.getField('title')}"`, true)
+          continue
         } else if (error instanceof NetworkError) {
           // Nothing will work for the other items either: stop, without opening any page
           Zotero.alert(Zotero.getMainWindow(), 'Sci-Hub',
@@ -213,32 +222,57 @@ class Scihub {
   private async updateItem(doi: string, item: ZoteroItem) {
     ZoteroUtil.showPopup('Fetching PDF', item.getField('title'))
 
-    let pdfUrl: string
+    let scihubError: unknown
     try {
-      pdfUrl = await this.fetchScihubPdfUrl(new URL(doi, this.getBaseScihubUrl()))
-    } catch (scihubError) {
+      await this.attachScihubPdf(doi, item)
+      return
+    } catch (error) {
       // Captcha and other unexpected errors are handled by the caller
-      if (!(scihubError instanceof PdfNotFoundError) && !(scihubError instanceof NetworkError)) throw scihubError
-      // Fall back to Sci-Net for papers Sci-Hub does not have (or cannot serve right now)
-      const scinetUrl = new URL(doi, this.getBaseScinetUrl())
-      Zotero.debug(`scihub: ${scihubError.message}, trying "${scinetUrl}"`)
-      try {
-        pdfUrl = await this.fetchScinetPdfUrl(scinetUrl)
-      } catch (scinetError) {
-        // Last resort: let Zotero look for an open-access copy (Unpaywall, OpenAlex, publisher page),
-        // which is what Sci-Hub itself suggests for recent papers
-        if (await this.attachOpenAccessPdf(item)) return
-        // Report an unreachable Sci-Hub rather than a missing PDF it could not even look for
-        if (scihubError instanceof NetworkError) throw scihubError
-        // Sci-Hub did answer: a blocked Sci-Net only means this PDF is missing, do not stop the run
-        if (scinetError instanceof NetworkError) {
-          throw new PdfNotFoundError(`Not on Sci-Hub nor in open access, and ${scinetError.host} cannot be reached`)
-        }
-        throw new PdfNotFoundError('Not found on Sci-Hub, Sci-Net nor in open access')
-      }
+      if (!(error instanceof PdfNotFoundError) && !(error instanceof NetworkError)
+        && !(error instanceof PdfDownloadError)) throw error
+      scihubError = error
     }
 
-    await ZoteroUtil.attachRemotePDFToItem(UrlUtil.urlToHttps(pdfUrl), item)
+    // Fall back to Sci-Net for papers Sci-Hub does not have (or cannot serve right now)
+    const scinetUrl = new URL(doi, this.getBaseScinetUrl())
+    Zotero.debug(`scihub: ${(scihubError as Error).message}, trying "${scinetUrl}"`)
+    try {
+      const pdfUrl = await this.fetchScinetPdfUrl(scinetUrl)
+      await ZoteroUtil.attachRemotePDFToItem(UrlUtil.urlToHttps(pdfUrl), item)
+      return
+    } catch (scinetError) {
+      // Last resort: let Zotero look for an open-access copy (Unpaywall, OpenAlex, publisher page),
+      // which is what Sci-Hub itself suggests for recent papers
+      if (await this.attachOpenAccessPdf(item)) return
+      // Report an unreachable Sci-Hub rather than a missing PDF it could not even look for
+      if (scihubError instanceof NetworkError) throw scihubError
+      // Sci-Hub found the paper but its storage nodes failed: a per-item download failure
+      if (scihubError instanceof PdfDownloadError || scinetError instanceof PdfDownloadError) {
+        throw new PdfDownloadError(`PDF could not be downloaded from Sci-Hub or Sci-Net: ${(scihubError as Error).message}`)
+      }
+      // Sci-Hub did answer: a blocked Sci-Net only means this PDF is missing, do not stop the run
+      if (scinetError instanceof NetworkError) {
+        throw new PdfNotFoundError(`Not on Sci-Hub nor in open access, and ${scinetError.host} cannot be reached`)
+      }
+      throw new PdfNotFoundError('Not found on Sci-Hub, Sci-Net nor in open access')
+    }
+  }
+
+  // Loads the Sci-Hub DOI page and downloads the PDF it links to. When the storage node
+  // fails (5xx, no answer, timeout), reloads the DOI page so Sci-Hub may pick another node
+  private async attachScihubPdf(doi: string, item: ZoteroItem): Promise<void> {
+    const scihubUrl = new URL(doi, this.getBaseScihubUrl())
+    for (let attempt = 1; ; attempt++) {
+      const pdfUrl = await this.fetchScihubPdfUrl(scihubUrl)
+      try {
+        await ZoteroUtil.attachRemotePDFToItem(UrlUtil.urlToHttps(pdfUrl), item)
+        return
+      } catch (error) {
+        if (!(error instanceof PdfStorageUnavailableError) || attempt >= SCIHUB_PDF_ATTEMPTS) throw error
+        Zotero.debug(`scihub: ${error.message} (attempt ${attempt}/${SCIHUB_PDF_ATTEMPTS}), reloading "${scihubUrl}"`)
+        await new Promise(resolve => setTimeout(resolve, SCIHUB_RETRY_DELAY_MS))
+      }
+    }
   }
 
   private async attachOpenAccessPdf(item: ZoteroItem): Promise<boolean> {

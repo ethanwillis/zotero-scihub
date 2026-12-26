@@ -1,8 +1,23 @@
-import { IZotero, ZoteroItem, ZoteroObserver, ProgressWindow } from '../typings/zotero'
+import { IZotero, ZoteroItem, ZoteroObserver, ProgressWindow, ZoteroLocalFile } from '../typings/zotero'
 import { regularItem1, regularItem2, attachmentsById } from './zoteroItem.mock'
 import { spy } from 'sinon'
 
 const progressWindowSpy = spy()
+
+// In-memory nsIFile stand-in: nothing touches the disk
+class FakeLocalFile implements ZoteroLocalFile {
+  public path: string
+  public removed = false
+
+  constructor(path: string) {
+    this.path = path
+  }
+
+  public clone(): FakeLocalFile { return new FakeLocalFile(this.path) }
+  public append(name: string): void { this.path = `${this.path}/${name}` }
+  public exists(): boolean { return !this.removed }
+  public remove(_recursive: boolean): void { this.removed = true }
+}
 
 const Zotero: IZotero = new class {
   public Scihub
@@ -61,9 +76,19 @@ const Zotero: IZotero = new class {
       noCache?: boolean
       successCodes?: number[] | false
       headers?: Record<string, string>
+      timeout?: number
+      errorDelayMax?: number
     }): Promise<XMLHttpRequest> {
       const xhr = new XMLHttpRequest()
       xhr.open(method, url, false)
+      // Record request headers (sinon refuses forbidden ones such as User-Agent)
+      for (const [name, value] of Object.entries(options?.headers ?? {})) {
+        try {
+          xhr.setRequestHeader(name, value)
+        } catch {
+          // forbidden header name: irrelevant for the tests
+        }
+      }
       if (options?.responseType) {
         xhr.responseType = options.responseType
       }
@@ -72,9 +97,26 @@ const Zotero: IZotero = new class {
     }
   }
 
+  public File = new class {
+    public async putContentsAsync(_path: ZoteroLocalFile | string, _data: string | Blob): Promise<void> {
+      return Promise.resolve()
+    }
+    public getValidFileName(fileName: string) { return fileName }
+  }
+
   public Attachments = new class {
     public async importFromURL(_options: Record<string, any>): Promise<ZoteroItem> {
       return Promise.resolve(regularItem1)
+    }
+    public async createTemporaryStorageDirectory(): Promise<ZoteroLocalFile> {
+      return Promise.resolve(new FakeLocalFile('/zotero/storage/tmp-abcdef'))
+    }
+    public async createURLAttachmentFromTemporaryStorageDirectory(_options: Record<string, any>): Promise<ZoteroItem> {
+      return Promise.resolve(regularItem1)
+    }
+    public isRenameAllowedForType(_contentType: string, _libraryID?: string) { return true }
+    public getFileBaseNameFromItem(item: ZoteroItem, _options?: { attachmentTitle?: string }) {
+      return `Renamed - ${item.getField('title')}`
     }
     public async addAvailableFile(_item: ZoteroItem, _options?: { methods?: string[] }): Promise<ZoteroItem | false> {
       return Promise.resolve(false)
@@ -100,4 +142,4 @@ const Zotero: IZotero = new class {
   }
 }
 
-export { Zotero, progressWindowSpy }
+export { Zotero, progressWindowSpy, FakeLocalFile }

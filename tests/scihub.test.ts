@@ -20,7 +20,7 @@ describe('Scihub test', () => {
     let server
 
     beforeEach(() => {
-      attachmentSpy = spy(Zotero.Attachments, 'importFromURL')
+      attachmentSpy = spy(Zotero.Attachments, 'createURLAttachmentFromTemporaryStorageDirectory')
 
       // Allows sinon to enable FakeXHR module, since xhr is not available otherwise
       globalThis.XMLHttpRequest = FakeXMLHttpRequest
@@ -46,6 +46,11 @@ describe('Scihub test', () => {
         '<html><body><div class="question"><div class="ask">Вы робот?</div><div class="answer">Нет</div></div>' +
         '<altcha-widget></altcha-widget></body></html>',
       ])
+      // PDFs linked from the pages above and below; Sci-Hub serves them with a newline before the header
+      for (const url of ['https://example.com/regular_item_1.pdf', 'https://example.com/doi_in_extra_item.pdf?param=val#tag',
+        'https://example.com/doi_in_url_item.pdf', 'https://sci-net.xyz/storage/2024/paper.pdf', 'https://sci-net.xyz/storage/2024/paper.pdf#view=FitH']) {
+        server.respondWith('GET', url, [200, { 'Content-Type': 'application/pdf' }, '\n%PDF-1.4'])
+      }
       server.respondWith('GET', 'https://sci-hub.ru/42.0/69', [
         404, { 'Content-Type': 'application/xml' },
         '<html><body>статьи по запросу не найдены</body></html>',
@@ -103,15 +108,15 @@ describe('Scihub test', () => {
       expect(attachmentSpy.callCount).to.equals(3)
 
       expect(attachmentSpy.firstCall.args[0].url).to.equal('https://example.com/regular_item_1.pdf')
-      expect(attachmentSpy.firstCall.args[0].renameIfAllowedType).to.equal(true)
+      expect(attachmentSpy.firstCall.args[0].filename).to.equal('Renamed - regularItemTitle1.pdf')
       expect(attachmentSpy.firstCall.args[0].title).to.equal('regularItemTitle1')
 
       expect(attachmentSpy.secondCall.args[0].url).to.equal('https://example.com/doi_in_extra_item.pdf?param=val#tag')
-      expect(attachmentSpy.secondCall.args[0].renameIfAllowedType).to.equal(true)
+      expect(attachmentSpy.secondCall.args[0].filename).to.equal('Renamed - DOIinExtraItemTitle.pdf')
       expect(attachmentSpy.secondCall.args[0].title).to.equal('DOIinExtraItemTitle')
 
       expect(attachmentSpy.thirdCall.args[0].url).to.equal('https://example.com/doi_in_url_item.pdf')
-      expect(attachmentSpy.thirdCall.args[0].renameIfAllowedType).to.equal(true)
+      expect(attachmentSpy.thirdCall.args[0].filename).to.equal('Renamed - DOIinUrlItemTitle.pdf')
       expect(attachmentSpy.thirdCall.args[0].title).to.equal('DOIinUrlItemTitle')
     })
 
@@ -142,7 +147,7 @@ describe('Scihub test', () => {
 
       expect(attachmentSpy.calledOnce).to.be.true
       expect(attachmentSpy.firstCall.args[0].url).to.equal('https://sci-net.xyz/storage/2024/paper.pdf#view=FitH')
-      expect(attachmentSpy.firstCall.args[0].renameIfAllowedType).to.equal(true)
+      expect(attachmentSpy.firstCall.args[0].filename).to.equal('Renamed - regularItemTitle2.pdf')
     })
 
     it('attaches an open-access copy when neither Sci-Hub nor Sci-Net have the PDF', async () => {
@@ -156,6 +161,122 @@ describe('Scihub test', () => {
       expect(progressWindowSpy.calledWith('Error')).to.be.false
 
       openAccessStub.restore()
+    })
+
+    describe('PDF storage node failures', function() {
+      // two 1 s delays between the three Sci-Hub attempts
+      this.timeout(10000)
+      const doiPage = (node: string) =>
+        `<html><head><meta name="citation_pdf_url" content="/storage/${node}/regular_item_1.pdf"/></head><body></body></html>`
+
+      it('reloads the Sci-Hub page when the PDF storage node answers 504 and attaches the PDF from the next node', async () => {
+        let pageLoads = 0
+        server.respondWith('GET', 'https://sci-hub.ru/10.1037/a0023781', xhr => {
+          pageLoads++
+          // first load is served by the broken moscow node, the reload by the working dace node
+          xhr.respond(200, { 'Content-Type': 'application/xml' }, doiPage(pageLoads === 1 ? 'moscow' : 'dace'))
+        })
+        server.respondWith('GET', 'https://sci-hub.ru/storage/moscow/regular_item_1.pdf',
+          [504, { 'Content-Type': 'text/html' }, '<html><body>504 Gateway Time-out</body></html>'])
+        server.respondWith('GET', 'https://sci-hub.ru/storage/dace/regular_item_1.pdf',
+          [200, { 'Content-Type': 'application/pdf' }, '%PDF-1.5'])
+
+        await Zotero.Scihub.updateItems([regularItem1])
+
+        expect(pageLoads).to.equal(2)
+        expect(attachmentSpy.calledOnce).to.be.true
+        expect(attachmentSpy.firstCall.args[0].url).to.equal('https://sci-hub.ru/storage/dace/regular_item_1.pdf')
+        expect(progressWindowSpy.calledWith('Error')).to.be.false
+      })
+
+      it('retries a storage node that times out', async () => {
+        let pageLoads = 0
+        server.respondWith('GET', 'https://sci-hub.ru/10.1037/a0023781', xhr => {
+          pageLoads++
+          xhr.respond(200, { 'Content-Type': 'application/xml' }, doiPage(pageLoads === 1 ? 'moscow' : 'dace'))
+        })
+        server.respondWith('GET', 'https://sci-hub.ru/storage/dace/regular_item_1.pdf',
+          [200, { 'Content-Type': 'application/pdf' }, '%PDF-1.5'])
+        const fakeRequest = Zotero.HTTP.request.bind(Zotero.HTTP)
+        const requestStub = stub(Zotero.HTTP, 'request').callsFake((method, url, options) => {
+          if (url.includes('/storage/moscow/')) {
+            const timeout = new Error(`HTTP request to ${url} timed out after 20000 ms`)
+            timeout.name = 'TimeoutException'
+            return Promise.reject(timeout)
+          }
+          return fakeRequest(method as string, url as string, options as Parameters<typeof fakeRequest>[2])
+        })
+
+        try {
+          await Zotero.Scihub.updateItems([regularItem1])
+        } finally {
+          requestStub.restore()
+        }
+
+        expect(pageLoads).to.equal(2)
+        expect(attachmentSpy.calledOnce).to.be.true
+        expect(attachmentSpy.firstCall.args[0].url).to.equal('https://sci-hub.ru/storage/dace/regular_item_1.pdf')
+      })
+
+      it('falls back to Sci-Net when the Sci-Hub storage node keeps answering 504', async () => {
+        let pageLoads = 0
+        server.respondWith('GET', 'https://sci-hub.ru/10.1037/a0023781', xhr => {
+          pageLoads++
+          xhr.respond(200, { 'Content-Type': 'application/xml' }, doiPage('moscow'))
+        })
+        server.respondWith('GET', 'https://sci-hub.ru/storage/moscow/regular_item_1.pdf',
+          [504, { 'Content-Type': 'text/html' }, '504 Gateway Time-out'])
+        server.respondWith('GET', 'https://sci-net.xyz/10.1037/a0023781', [
+          200, { 'Content-Type': 'application/xml' },
+          '<html><body><div class="pdf"><iframe src="/storage/2024/paper.pdf"></iframe></div></body></html>',
+        ])
+
+        await Zotero.Scihub.updateItems([regularItem1])
+
+        expect(pageLoads).to.equal(3)
+        expect(attachmentSpy.calledOnce).to.be.true
+        expect(attachmentSpy.firstCall.args[0].url).to.equal('https://sci-net.xyz/storage/2024/paper.pdf')
+      })
+
+      it('persistent 504: skips the item without a captcha alert and continues with the next item', async () => {
+        const openInViewerSpy = spy(Zotero, 'openInViewer')
+        const alertStub = stub(Zotero, 'alert')
+        const openAccessStub = stub(Zotero.Attachments, 'addAvailableFile').resolves(false)
+        let pageLoads = 0
+        // regularItem1: Sci-Hub always points to the broken moscow node
+        server.respondWith('GET', 'https://sci-hub.ru/10.1037/a0023781', xhr => {
+          pageLoads++
+          xhr.respond(200, { 'Content-Type': 'application/xml' }, doiPage('moscow'))
+        })
+        server.respondWith('GET', 'https://sci-hub.ru/storage/moscow/regular_item_1.pdf',
+          [504, { 'Content-Type': 'text/html' }, '504 Gateway Time-out'])
+        // regularItem2 follows and is served by a working node
+        server.respondWith('GET', 'https://sci-hub.ru/10.1119/1.2805241',
+          [200, { 'Content-Type': 'application/xml' }, doiPage('dace').replace('regular_item_1', 'regular_item_2')])
+        server.respondWith('GET', 'https://sci-hub.ru/storage/dace/regular_item_2.pdf',
+          [200, { 'Content-Type': 'application/pdf' }, '%PDF-1.5'])
+
+        try {
+          await Zotero.Scihub.updateItems([regularItem1, regularItem2])
+        } finally {
+          openAccessStub.restore()
+        }
+
+        expect(pageLoads).to.equal(3)
+        // Sci-Net and the open-access lookup were tried for the failed item
+        expect(openAccessStub.calledOnceWith(regularItem1)).to.be.true
+        // no captcha alert, no page opened
+        expect(alertStub.notCalled).to.be.true
+        expect(openInViewerSpy.notCalled).to.be.true
+        // an error popup for the failed item, and the second item got its PDF
+        expect(progressWindowSpy.calledWith('Error')).to.be.true
+        expect(attachmentSpy.calledOnce).to.be.true
+        expect(attachmentSpy.firstCall.args[0].url).to.equal('https://sci-hub.ru/storage/dace/regular_item_2.pdf')
+        expect(attachmentSpy.firstCall.args[0].parentItemID).to.equal(regularItem2.id)
+
+        openInViewerSpy.restore()
+        alertStub.restore()
+      })
     })
 
     it('captcha redirects user and stops execution', async () => {
